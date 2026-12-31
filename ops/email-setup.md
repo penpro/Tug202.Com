@@ -151,8 +151,9 @@ v=DMARC1; p=reject; rua=mailto:wesleyaweaverjr@gmail.com               # step 3,
 - Never mail an address that bounced. Handled automatically (suppression sync + audience filter).
 - Make unsubscribing trivial. Done — one-click `List-Unsubscribe` header and a footer link.
 - Keep volume steady. The trickle pacing exists for this; a cold domain that suddenly sends 10,000 looks like a compromised account.
-- Prefer confirmed addresses. The "keep me on the list" button builds that list; after a few sends, mail `confirmed` first and the rest rarely.
-- Watch the SES console's **Reputation metrics**: bounce rate under 5%, complaints under 0.1%. AWS pauses accounts that pass those.
+- Mail only people who asked for it. The server enforces this when the list is built and again before each message: website subscribers, plus contacts whose primary address is confirmed and who opted in, plus anyone who clicked "keep me on the list". Scanned, alternate and guessed addresses can't be mailed.
+- A blast stops itself. Every 25 messages it waits two minutes and pulls the suppression list; at 3 or more bounces and 2% or more it pauses and can't be resumed. It also pauses if AWS has paused the account, if the bounce list can't be read, or after 5 failures in a row.
+- Watch the SES console's **Reputation metrics**: bounce rate under 2%, complaints under 0.1%. AWS reviews accounts around 5% bounces and can pause them.
 
 **d. Nice-to-have, later.** Google Postmaster Tools (postmaster.google.com) shows Gmail-specific spam rates for the domain — free, one TXT record. BIMI puts the crest next to our name in some clients but needs a paid certificate (~$1,000/yr); not worth it for us.
 

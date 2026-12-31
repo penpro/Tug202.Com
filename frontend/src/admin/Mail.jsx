@@ -11,7 +11,7 @@ const blankBlast = () => ({
   subject: '', preheader: '', image: 'auto', cta_label: 'Donate', cta_url: 'https://tug202.org/support',
   topic: 'newsletter', confirm_button: true, rate_per_minute: 30, daily_cap: 0,
   body: 'Hi {{first_name|there}},\n\nA few years ago you signed up for updates about the historic tug Comanche — maybe at Olympia Harbor Days, in Bremerton, or aboard the ship. A lot has happened since, and we wanted to reconnect.\n\nThe ship is now cared for by a new nonprofit, the Tug Comanche Historical Rescue Foundation, and she is still underway under her own power. We have a new website with the full story: https://tug202.org\n\nIf you would rather not hear from us, there is an unsubscribe link at the bottom and we will take you off the list right away.\n\nThank you for being part of Comanche\'s story.\n\n— The Comanche crew',
-  audience: { source: 'crm', statuses: ['unverified'], kinds: ['primary'], confidence: [], tag: '' }
+  audience: { source: 'both', tag: '' }
 })
 
 export default function Mail() {
@@ -48,34 +48,27 @@ export default function Mail() {
   )
 }
 
+const SOURCES = [['both', 'Everyone who opted in'], ['subscribers', 'Website subscribers only'], ['crm', 'Confirmed contacts only']]
+
 function AudiencePicker({ a, onChange }) {
   const [info, setInfo] = useState(null)
   const set = (patch) => onChange({ ...a, ...patch })
-  const tog = (k, v) => set({ [k]: a[k].includes(v) ? a[k].filter(x => x !== v) : [...a[k], v] })
   useEffect(() => { const t = setTimeout(() => api('/admin/blasts/audience', { method: 'POST', body: { audience: a } }).then(setInfo).catch(() => setInfo(null)), 300); return () => clearTimeout(t) }, [JSON.stringify(a)]) // eslint-disable-line
   const crm = a.source !== 'subscribers'
   return (
     <div className="admin-new" style={{ marginBottom: 0 }}>
       <div style={{ fontWeight: 600, color: 'var(--navy-800)', marginBottom: 8 }}>Audience {info && <span className="pill" style={{ background: 'var(--stripe)' }}>{info.count} addresses</span>}</div>
-      <div className="row" style={{ gridTemplateColumns: 'auto auto auto 1fr', alignItems: 'start', gap: 20 }}>
+      <div className="row" style={{ gridTemplateColumns: 'auto 1fr', alignItems: 'start', gap: 20 }}>
         <div>
-          <label style={{ fontSize: '0.85rem' }}>Source</label>
-          {[['crm', 'CRM (scanned lists)'], ['subscribers', 'Website subscribers'], ['both', 'Both']].map(([v, l]) => <label className="check" key={v}><input type="radio" checked={a.source === v} onChange={() => set({ source: v })} /> {l}</label>)}
+          <label style={{ fontSize: '0.85rem' }}>Send to</label>
+          {SOURCES.map(([v, l]) => <label className="check" key={v}><input type="radio" checked={a.source === v} onChange={() => set({ source: v })} /> {l}</label>)}
         </div>
         {crm && <div>
-          <label style={{ fontSize: '0.85rem' }}>Address status</label>
-          {['unverified', 'sent', 'confirmed'].map(s => <label className="check" key={s}><input type="checkbox" checked={a.statuses.includes(s)} onChange={() => tog('statuses', s)} /> {s}</label>)}
-        </div>}
-        {crm && <div>
-          <label style={{ fontSize: '0.85rem' }}>Address kind</label>
-          {[['primary', 'primary (best read)'], ['alternate', 'alternates'], ['permutation', 'guesses']].map(([k, l]) => <label className="check" key={k}><input type="checkbox" checked={a.kinds.includes(k)} onChange={() => tog('kinds', k)} /> {l}</label>)}
-        </div>}
-        {crm && <div>
-          <label style={{ fontSize: '0.85rem' }}>Tag (optional)</label>
+          <label style={{ fontSize: '0.85rem' }}>Contacts tag (optional)</label>
           <input value={a.tag || ''} onChange={e => set({ tag: e.target.value })} placeholder="e.g. pt-local, hnsa" style={{ width: '100%', font: 'inherit', padding: 8, border: '1px solid #b9b3a6', borderRadius: 4 }} />
-          <div className="small" style={{ marginTop: 6 }}>Bounced and unsubscribed addresses are always excluded.</div>
         </div>}
       </div>
+      <div className="small" style={{ marginTop: 8 }}>Only people who signed up or confirmed their address. Scanned, alternate and guessed addresses can&rsquo;t be mailed until their owner does, and bounced or unsubscribed ones never are.</div>
       {info?.sample?.length > 0 && <div className="small" style={{ marginTop: 8 }}>First few: {info.sample.map(s => s.email).join(', ')}{info.count > info.sample.length ? ', …' : ''}</div>}
     </div>
   )
@@ -117,7 +110,7 @@ function Toolbar({ area, value, onChange }) {
   return (
     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', margin: '0 0 6px' }}>
       <B onClick={wrap('**', '**', 'bold text')} title="Bold"><strong>B</strong></B>
-      <B onClick={link()} title="Insert a link">&#128279; Link</B>
+      <B onClick={link} title="Insert a link">&#128279; Link</B>
       <B onClick={lines('- ')} title="Bullet list">&bull; List</B>
       <B onClick={wrap('\n\n', '\n\n', '')} title="New paragraph">&para;</B>
       <span style={{ width: 10 }} />
@@ -183,17 +176,17 @@ function Composer({ initial, pool, groups, onDone }) {
             <div><label>Pace <span className="small">(messages per minute)</span></label><input type="number" min={1} max={600} value={b.rate_per_minute ?? 30} onChange={e => setB({ ...b, rate_per_minute: Number(e.target.value) })} /></div>
             <div><label>Daily cap <span className="small">(0 = none)</span></label><input type="number" min={0} value={b.daily_cap ?? 0} onChange={e => setB({ ...b, daily_cap: Number(e.target.value) })} /></div>
           </div>
-          <div className="small">Trickle defaults keep us under SES limits: 30/min is one every 2 s, so 250 addresses take about 8 minutes. The account ceiling is 50,000 a day and 14 a second.</div>
+          <div className="small">Trickle defaults keep us under SES limits: 30/min is one every 2 s, and every 25 messages the blast waits two minutes to see what bounced. It stops itself if bounces reach 2%. The account ceiling is 50,000 a day and 14 a second.</div>
           <div>
             <label>Kind of mail <span className="small">(people who turned this topic off are skipped)</span></label>
             <select value={b.topic || ''} onChange={e => setB({ ...b, topic: e.target.value })}>
               <option value="">Any — send to everyone on the list</option>
               {groups.map(g => <option key={g.key} value={g.key}>{g.label}</option>)}
             </select>
-            <div className="small" style={{ marginTop: 4 }}>{(groups.find(g => g.key === b.topic) || {}).hint || 'No topic filter: this goes to every reachable address, so keep it rare.'}</div>
+            <div className="small" style={{ marginTop: 4 }}>{(groups.find(g => g.key === b.topic) || {}).hint || 'No topic filter: this goes to everyone who opted in to anything, so keep it rare.'}</div>
           </div>
           <label className="check"><input type="checkbox" checked={b.confirm_button !== false && b.confirm_button !== 0} onChange={e => setB({ ...b, confirm_button: e.target.checked })} /> <span>Include the &ldquo;Yes, keep me on the list&rdquo; button <span className="small">— useful when re-establishing contact, noise on a normal newsletter</span></span></label>
-          <AudiencePicker a={b.audience} onChange={audience => setB({ ...b, audience })} />
+          <AudiencePicker a={{ ...b.audience, topic: b.topic }} onChange={audience => setB({ ...b, audience })} />
           {err && <div className={`form-msg ${/Test sent/.test(err) ? 'ok' : 'err'}`}>{err}</div>}
           <div className="btn-row">
             <button className="btn btn-outline" onClick={test} disabled={busy || !b.subject || !b.body}>Send test to me</button>
@@ -270,7 +263,7 @@ function Detail({ id, openPreview, onBack, onEdit }) {
   const remove = async () => { if (confirm('Delete this blast and its send log?')) { await api(`/admin/blasts/${id}`, { method: 'DELETE' }); onBack() } }
 
   if (!b) return <p className="small">{err || 'Loading…'}</p>
-  const pct = b.total ? Math.round(((b.sent + b.failed) / b.total) * 100) : 0
+  const pct = b.total ? Math.round(((b.sent + b.failed + (b.byStatus.skipped || 0)) / b.total) * 100) : 0
   const sandbox = (rows || []).some(r => /not verified/i.test(r.error))
   return (
     <div>
@@ -283,7 +276,7 @@ function Detail({ id, openPreview, onBack, onEdit }) {
           {b.status === 'draft' && <button className="btn btn-primary" onClick={() => act('send', 'Send this blast to the selected audience now? This cannot be undone.')}>Send now</button>}
           {b.status === 'scheduled' && <button className="btn btn-outline" onClick={() => act('unschedule')}>Cancel schedule</button>}
           {b.status === 'sending' && <button className="btn btn-outline" onClick={() => act('pause')}>Pause</button>}
-          {b.status === 'paused' && <button className="btn btn-primary" onClick={() => act('resume')}>Resume</button>}
+          {b.status === 'paused' && !/can't be resumed/.test(b.note) && <button className="btn btn-primary" onClick={() => act('resume')}>Resume</button>}
           {b.failed > 0 && b.status !== 'sending' && <button className="btn btn-outline" onClick={() => act('requeue', `Put the ${b.failed} failed addresses back in the queue?`)}>Retry failed</button>}
           {b.status !== 'sending' && <button className="btn btn-outline" style={{ borderColor: 'var(--stripe)', color: 'var(--stripe)' }} onClick={remove}>Delete</button>}
         </div>
@@ -302,8 +295,8 @@ function Detail({ id, openPreview, onBack, onEdit }) {
 
       {b.status !== 'draft' && (
         <>
-          <div className="stats" style={{ gridTemplateColumns: 'repeat(6, 1fr)' }}>
-            {[['total', b.total, ''], ['sent', b.sent, '#1f6b2a'], ['confirmed', b.byStatus.confirmed || 0, '#1f6b2a'], ['failed', b.failed, '#b8321f'], ['bounced', b.byStatus.bounced || 0, '#b8321f'], ['queued', b.byStatus.queued || 0, '']].map(([l, n, c]) => (
+          <div className="stats" style={{ gridTemplateColumns: 'repeat(7, 1fr)' }}>
+            {[['total', b.total, ''], ['sent', b.sent, '#1f6b2a'], ['confirmed', b.byStatus.confirmed || 0, '#1f6b2a'], ['failed', b.failed, '#b8321f'], ['bounced', b.byStatus.bounced || 0, '#b8321f'], ['skipped', b.byStatus.skipped || 0, ''], ['queued', b.byStatus.queued || 0, '']].map(([l, n, c]) => (
               <div className="stat" key={l} style={{ cursor: 'pointer' }} onClick={() => loadRows(l === 'total' ? '' : l)}><div className="stat-n" style={{ color: c || undefined }}>{n}</div><div className="stat-l">{l}</div></div>
             ))}
           </div>
@@ -356,6 +349,6 @@ function AudienceSummary({ a }) {
   const [info, setInfo] = useState(null)
   useEffect(() => { api('/admin/blasts/audience', { method: 'POST', body: { audience: a } }).then(setInfo).catch(() => {}) }, [JSON.stringify(a)]) // eslint-disable-line
   return (
-    <div className="notice notice-brass"><p><strong>Will send to {info ? info.count : '…'} addresses.</strong> Source: {a.source}{a.source !== 'subscribers' && ` · status ${a.statuses.join('/')} · kinds ${a.kinds.join('/')}${a.tag ? ` · tag ${a.tag}` : ''}`}. Bounced/unsubscribed always excluded.</p></div>
+    <div className="notice notice-brass"><p><strong>Will send to {info ? info.count : '…'} addresses.</strong> {(SOURCES.find(([v]) => v === a.source) || SOURCES[0])[1]}{a.source !== 'subscribers' && a.tag ? ` · contacts tagged ${a.tag}` : ''}. Unconfirmed, bounced and unsubscribed addresses are left out.</p></div>
   )
 }

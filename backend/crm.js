@@ -37,6 +37,10 @@ async function upsertContact(who, opts = {}) {
     if (tags) { sets.push("tags = TRIM(BOTH ',' FROM CONCAT_WS(',', NULLIF(tags, ''), ?))"); args.push(tags); }
     if (who.optin) sets.push('optin = 1');
     if (note) { sets.push("notes = TRIM(CONCAT_WS('\\n', NULLIF(notes, ''), ?))"); args.push(note); }
+    // They typed this address in and asked for mail, so it's no longer a scan or
+    // a guess. Bounced and unsubscribed stay as they are.
+    if (who.optin) await pool.execute("UPDATE contact_emails SET kind = 'primary', status = 'confirmed', status_at = NOW(), status_note = ? WHERE contact_id = ? AND email = ? AND status IN ('unverified','sent')",
+      [str(who.statusNote, 300) || 'gave us this address directly', contactId, email]);
     if (sets.length) await pool.execute(`UPDATE contacts SET ${sets.join(', ')} WHERE id = ?`, [...args, contactId]);
   } else {
     const [ins] = await pool.execute(

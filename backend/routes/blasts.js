@@ -31,57 +31,91 @@ const pub = express.Router();
 
 // Pacing is per blast: rate_per_minute (default 30 = one every 2 s; SES sandbox
 // allows 1/s) and an optional daily_cap (SES sandbox: 200/day). Both editable.
-const SUPPRESSED = "SELECT DISTINCT email FROM contact_emails WHERE status IN ('bounced','unsubscribed') UNION SELECT DISTINCT email FROM blast_recipients WHERE status IN ('bounced','complained') UNION SELECT email FROM newsletter_subscribers WHERE unsubscribed_at IS NOT NULL";
+const SUPPRESSED = "SELECT DISTINCT email FROM contact_emails WHERE status IN ('bounced','unsubscribed') UNION SELECT DISTINCT email FROM blast_recipients WHERE status IN ('bounced','complained') UNION SELECT email FROM newsletter_subscribers WHERE unsubscribed_at IS NOT NULL UNION SELECT email FROM ses_events WHERE event_type LIKE 'suppression-%'";
 
 // ---- audience ---------------------------------------------------------------
-// audience: { source: 'crm'|'subscribers'|'both', statuses, kinds, tag, confidence, topic }
-// topic filters by mail group: an address is included unless it has explicitly
-// turned that group off in the preference centre.
-async function buildAudience(a) {
+// Who may be mailed. This is the only place that decides it: the list is built
+// from it, and every recipient is checked against it again just before sending,
+// so an old queue can't slip past a rule that has since tightened.
+//
+// A CRM address needs its owner's say-so: they clicked a link we mailed to it,
+// or it's the primary address of someone who opted in. Scanned, alternate and
+// guessed addresses don't qualify until then, and "confirmed" alone is not
+// enough: contact-form writers and receipt requests are stored that way too.
+const CONSENTED = `e.status = 'confirmed' AND (e.status_note IN ('clicked keep-me', 'chose topics') OR (e.kind = 'primary' AND c.optin = 1))`;
+
+// audience: { source: 'crm'|'subscribers'|'both', tag, topic }; `only` narrows
+// it to one address. Older drafts also carry statuses/kinds: ignored.
+async function buildAudience(a, only) {
   const out = new Map(); // email -> { email, name, contact_email_id }
-  const src = a.source || 'crm';
-  if (src === 'crm' || src === 'both') {
-    const where = []; const args = [];
-    const statuses = (a.statuses || ['unverified']).filter(s => ['unverified', 'sent', 'confirmed'].includes(s));
-    where.push(`e.status IN (${statuses.map(() => '?').join(',') || "''"})`); args.push(...statuses);
-    const kinds = (a.kinds || ['primary']).filter(k => ['primary', 'alternate', 'permutation'].includes(k));
-    if (kinds.length) { where.push(`e.kind IN (${kinds.map(() => '?').join(',')})`); args.push(...kinds); }
-    const conf = (a.confidence || []).filter(c => ['high', 'medium', 'low', 'very low'].includes(c));
-    if (conf.length) { where.push(`e.confidence IN (${conf.map(() => '?').join(',')})`); args.push(...conf); }
-    if (a.tag) { where.push('FIND_IN_SET(?, c.tags)'); args.push(str(a.tag, 40)); }
-    const [rows] = await pool.query(`SELECT e.id, e.email, c.name FROM contact_emails e JOIN contacts c ON c.id = e.contact_id WHERE ${where.join(' AND ')} ORDER BY c.name, e.id`, args);
+  const src = ['crm', 'subscribers', 'both'].includes(a.source) ? a.source : 'both';
+  const one = only ? [only] : [];
+  const and = (col) => (only ? ` AND ${col} = ?` : '');
+  if (src !== 'subscribers') {
+    const args = [...one]; let tag = '';
+    if (a.tag) { tag = ' AND FIND_IN_SET(?, c.tags)'; args.push(str(a.tag, 40)); }
+    const [rows] = await pool.query(`SELECT e.id, e.email, c.name FROM contact_emails e JOIN contacts c ON c.id = e.contact_id WHERE ${CONSENTED}${and('e.email')}${tag} ORDER BY c.name, e.id`, args);
     for (const r of rows) if (!out.has(r.email)) out.set(r.email, { email: r.email, name: r.name, contact_email_id: r.id });
   }
-  if (src === 'subscribers' || src === 'both') {
-    const [rows] = await pool.query('SELECT email, name FROM newsletter_subscribers WHERE unsubscribed_at IS NULL ORDER BY id');
+  if (src !== 'crm') {
+    const [rows] = await pool.query(`SELECT email, name FROM newsletter_subscribers WHERE unsubscribed_at IS NULL${and('email')} ORDER BY id`, one);
     for (const r of rows) if (!out.has(r.email)) out.set(r.email, { email: r.email, name: r.name, contact_email_id: null });
   }
-  if (isGroup(a.topic)) {
-    const [off] = await pool.query(`SELECT email FROM mail_prefs WHERE \`${a.topic}\` = 0`);
-    for (const r of off) out.delete(r.email);
-  }
-  const [sup] = await pool.query(SUPPRESSED);
-  for (const s of sup) out.delete(s.email);
+  // This topic off, or (whatever the topic) every one of them off.
+  const off = [`(${GROUP_KEYS.map(k => `\`${k}\` = 0`).join(' AND ')})`];
+  if (isGroup(a.topic)) off.push(`\`${a.topic}\` = 0`);
+  const [no] = await pool.query(`SELECT email FROM mail_prefs WHERE (${off.join(' OR ')})${and('email')}`, one);
+  const [sup] = await pool.query(`SELECT email FROM (${SUPPRESSED}) s WHERE 1${and('email')}`, one);
+  for (const r of [...no, ...sup]) out.delete(r.email);
   return [...out.values()];
 }
+const mayMail = async (address, topic) => (await buildAudience({ source: 'both', topic }, address)).length > 0;
 
 // ---- sending loop (in-process; state lives in the DB) ----------------------
+// Brakes. Amazon wants bounces under 2%. A bounce arrives after the send, so
+// every CHECK_EVERY messages the blast waits, asks Amazon what bounced, and only
+// then goes on. Three bounces minimum, so one bad address can't stop a small list.
+const CHECK_EVERY = 25, CHECK_WAIT_MS = 2 * 60 * 1000;
+const MAX_BOUNCE_RATE = 0.02, MIN_BOUNCES = 3, MAX_FAILS_IN_A_ROW = 5;
 const running = new Set();
+const sleep = (ms) => new Promise(res => setTimeout(res, ms));
+const pauseBlast = async (id, why) => {
+  await pool.execute("UPDATE blasts SET status = 'paused', note = ? WHERE id = ? AND status = 'sending'", [str('Paused: ' + why, 300), id]);
+  console.warn('[blast]', id, 'paused:', why);
+};
 
 async function runBlast(id) {
   if (running.has(id)) return;
   running.add(id);
+  let checkedAt = -1, failsInARow = 0;
   try {
     for (;;) {
-      const [[b]] = await pool.query('SELECT status FROM blasts WHERE id = ?', [id]);
-      if (!b || b.status !== 'sending') break;
+      const [[blast]] = await pool.query('SELECT * FROM blasts WHERE id = ?', [id]);
+      if (!blast || blast.status !== 'sending') break;
+
+      const [[n]] = await pool.query("SELECT COUNT(sent_at) AS sent, COALESCE(SUM(status = 'bounced'), 0) AS bounced FROM blast_recipients WHERE blast_id = ?", [id]);
+      const bounced = Number(n.bounced);
+      if (bounced >= MIN_BOUNCES && bounced / n.sent >= MAX_BOUNCE_RATE) {
+        await pauseBlast(id, `${bounced} of ${n.sent} messages bounced (${Math.round(bounced / n.sent * 100)}%). The limit is ${MAX_BOUNCE_RATE * 100}%, so this mailing can't be resumed. Find out where those addresses came from before starting another.`); break;
+      }
+
       const [[r]] = await pool.query("SELECT * FROM blast_recipients WHERE blast_id = ? AND status = 'queued' ORDER BY id LIMIT 1", [id]);
       if (!r) { await pool.execute("UPDATE blasts SET status = 'done', finished_at = NOW(), note = NULL WHERE id = ?", [id]); break; }
-      const [[blast]] = await pool.query('SELECT * FROM blasts WHERE id = ?', [id]);
+
+      if (suppressed && n.sent % CHECK_EVERY === 0 && checkedAt !== n.sent) {
+        if (n.sent) await sleep(CHECK_WAIT_MS);
+        try { await syncSuppression(1); }
+        catch (err) { await pauseBlast(id, `couldn't ask Amazon which messages bounced (${err.message}).`); break; }
+        checkedAt = n.sent; continue; // re-read the status and the bounce count
+      }
       if (blast.daily_cap > 0) {
         // The cap is the SES account quota, so count every blast's sends today.
         const [[{ today }]] = await pool.query('SELECT COUNT(*) AS today FROM blast_recipients WHERE sent_at >= CURDATE()');
-        if (today >= blast.daily_cap) { await new Promise(res => setTimeout(res, 5 * 60 * 1000)); continue; } // cap hit: re-check every 5 min
+        if (today >= blast.daily_cap) { await sleep(5 * 60 * 1000); continue; } // cap hit: re-check every 5 min
+      }
+      if (!await mayMail(r.email, blast.topic)) {
+        await pool.execute("UPDATE blast_recipients SET status = 'skipped', error = 'Not confirmed, or has bounced or unsubscribed' WHERE id = ?", [r.id]);
+        continue;
       }
       try {
         const m = render(blast, { ...r, blastId: id });
@@ -89,25 +123,24 @@ async function runBlast(id) {
           headers: { 'List-Unsubscribe': `<${m.unsub}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' } });
         await pool.execute("UPDATE blast_recipients SET status = 'sent', message_id = ?, sent_at = NOW() WHERE id = ?", [mid || null, r.id]);
         await pool.execute('UPDATE blasts SET sent = sent + 1 WHERE id = ?', [id]);
-        if (r.contact_email_id) await pool.execute("UPDATE contact_emails SET status = 'sent', status_at = NOW() WHERE id = ? AND status = 'unverified'", [r.contact_email_id]);
+        failsInARow = 0;
       } catch (err) {
         const msg = str(err.message, 300);
-        // SES sandbox: only verified addresses are deliverable. Pause with a
-        // note and leave the row queued; Resume after production access.
-        if (/configuration set/i.test(msg)) {
-          await pool.execute("UPDATE blasts SET status = 'paused', note = ? WHERE id = ?", ['Paused: ' + msg, id]);
-          console.warn('[blast]', id, 'paused:', msg); break;
+        // Nothing to do with this address: pause and leave the row queued.
+        if (/configuration set/i.test(msg)) { await pauseBlast(id, msg); break; }
+        if (/SendingPaused|AccountSuspended/i.test(err.name) || /sending (is |has been )?(paused|suspended|disabled)/i.test(msg)) {
+          await pauseBlast(id, 'Amazon has paused sending for the whole account. Resume only once they have lifted it.'); break;
         }
         if (/not verified/i.test(msg)) {
-          await pool.execute("UPDATE blasts SET status = 'paused', note = ? WHERE id = ?", ['Paused: SES is still in the sandbox (recipients must be verified). Get production access, then Resume.', id]);
-          console.warn('[blast]', id, 'paused: SES sandbox'); break;
+          await pauseBlast(id, 'SES is still in the sandbox (recipients must be verified). Get production access, then Resume.'); break;
         }
         // Throttling / quota from SES: leave the row queued and back off rather than burn the queue.
-        if (/throttl|rate exceeded|Too many|quota|sending limit/i.test(msg)) { console.warn('[blast]', id, 'backing off:', msg); await new Promise(res => setTimeout(res, 60 * 1000)); continue; }
+        if (/throttl|rate exceeded|Too many|quota|sending limit/i.test(msg)) { console.warn('[blast]', id, 'backing off:', msg); await sleep(60 * 1000); continue; }
         await pool.execute("UPDATE blast_recipients SET status = 'failed', error = ? WHERE id = ?", [msg, r.id]);
         await pool.execute('UPDATE blasts SET failed = failed + 1 WHERE id = ?', [id]);
+        if (++failsInARow >= MAX_FAILS_IN_A_ROW) { await pauseBlast(id, `${failsInARow} messages in a row failed. Last error: ${msg}`); break; }
       }
-      await new Promise(res => setTimeout(res, Math.max(200, Math.round(60000 / Math.max(1, blast.rate_per_minute || 30)))));
+      await sleep(Math.max(200, Math.round(60000 / Math.max(1, blast.rate_per_minute || 30))));
     }
   } finally { running.delete(id); }
 }
@@ -118,9 +151,9 @@ async function startBlast(id) {
   if (!b || !['draft', 'scheduled'].includes(b.status)) return { error: 'Already sent or sending' };
   if (backendName === 'none') return { error: 'No mail backend configured' };
   const list = await buildAudience(typeof b.audience === 'string' ? JSON.parse(b.audience) : b.audience);
-  if (!list.length) return { error: 'Audience is empty' };
+  if (!list.length) return { error: 'Nobody in this audience has signed up or confirmed their address' };
   for (const r of list) await pool.execute('INSERT IGNORE INTO blast_recipients (blast_id, email, name, contact_email_id) VALUES (?, ?, ?, ?)', [id, r.email, r.name || '', r.contact_email_id]);
-  await pool.execute("UPDATE blasts SET status = 'sending', total = ?, started_at = NOW() WHERE id = ?", [list.length, id]);
+  await pool.execute("UPDATE blasts SET status = 'sending', note = NULL, total = ?, started_at = NOW() WHERE id = ?", [list.length, id]);
   runBlast(id);
   return { ok: true, total: list.length };
 }
@@ -162,7 +195,11 @@ async function tick() {
   try {
     const [run] = await pool.query("SELECT id FROM blasts WHERE status = 'sending'"); run.forEach(r => runBlast(r.id));
     const [due] = await pool.query("SELECT id FROM blasts WHERE status = 'scheduled' AND scheduled_at <= NOW()");
-    for (const r of due) await startBlast(r.id);
+    for (const r of due) {
+      // Couldn't start (nobody to mail, say): back to a draft with the reason, not a retry every minute.
+      const out = await startBlast(r.id);
+      if (out.error) await pool.execute("UPDATE blasts SET status = 'draft', scheduled_at = NULL, note = ? WHERE id = ? AND status = 'scheduled'", [str('Did not send as scheduled: ' + out.error, 300), r.id]);
+    }
   } catch (err) { console.error('[blasts:tick]', err.message); }
 }
 setTimeout(tick, 3000);
@@ -199,7 +236,7 @@ admin.post('/blasts', async (req, res, next) => {
     const b = fields(req.body || {});
     if (!b.subject || !b.body) return res.status(400).json({ error: 'Subject and body required' });
     const [r] = await pool.execute('INSERT INTO blasts (subject, preheader, body, image, cta_label, cta_url, topic, confirm_button, audience, rate_per_minute, daily_cap, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [b.subject, b.preheader, b.body, b.image, b.cta_label, b.cta_url, b.topic, b.confirm_button, JSON.stringify({ ...(req.body?.audience || { source: 'crm' }), topic: b.topic }), b.rate_per_minute, b.daily_cap, req.user.id || null]);
+      [b.subject, b.preheader, b.body, b.image, b.cta_label, b.cta_url, b.topic, b.confirm_button, JSON.stringify({ ...(req.body?.audience || { source: 'both' }), topic: b.topic }), b.rate_per_minute, b.daily_cap, req.user.id || null]);
     res.status(201).json({ id: r.insertId });
   } catch (err) { next(err); }
 });
@@ -221,7 +258,7 @@ admin.patch('/blasts/:id', async (req, res, next) => {
     if (!['draft', 'scheduled'].includes(b.status)) return res.status(400).json({ error: 'Only drafts can be edited' });
     const f = fields(req.body || {});
     await pool.execute('UPDATE blasts SET subject = ?, preheader = ?, body = ?, image = ?, cta_label = ?, cta_url = ?, topic = ?, confirm_button = ?, audience = ?, rate_per_minute = ?, daily_cap = ? WHERE id = ?',
-      [f.subject, f.preheader, f.body, f.image, f.cta_label, f.cta_url, f.topic, f.confirm_button, JSON.stringify({ ...(req.body?.audience || { source: 'crm' }), topic: f.topic }), f.rate_per_minute, f.daily_cap, id]);
+      [f.subject, f.preheader, f.body, f.image, f.cta_label, f.cta_url, f.topic, f.confirm_button, JSON.stringify({ ...(req.body?.audience || { source: 'both' }), topic: f.topic }), f.rate_per_minute, f.daily_cap, id]);
     res.json({ ok: true });
   } catch (err) { next(err); }
 });
