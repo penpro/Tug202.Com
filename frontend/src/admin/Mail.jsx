@@ -9,8 +9,8 @@ const STATUS_COLOR = { draft: '#7a8190', scheduled: '#5b6b8a', sending: '#1d4278
 const fmtWhen = (d) => new Date(d).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })
 const blankBlast = () => ({
   subject: '', preheader: '', image: 'auto', cta_label: 'Donate', cta_url: 'https://tug202.org/support',
-  topic: 'newsletter', confirm_button: true, rate_per_minute: 30, daily_cap: 0,
-  body: 'Hi {{first_name|there}},\n\nA few years ago you signed up for updates about the historic tug Comanche — maybe at Olympia Harbor Days, in Bremerton, or aboard the ship. A lot has happened since, and we wanted to reconnect.\n\nThe ship is now cared for by a new nonprofit, the Tug Comanche Historical Rescue Foundation, and she is still underway under her own power. We have a new website with the full story: https://tug202.org\n\nIf you would rather not hear from us, there is an unsubscribe link at the bottom and we will take you off the list right away.\n\nThank you for being part of Comanche\'s story.\n\n— The Comanche crew',
+  topic: 'newsletter', confirm_button: false, rate_per_minute: 30, daily_cap: 0,
+  body: 'Hi {{first_name|there}},\n\nThank you for following the historic tug Comanche.\n\nShe is cared for by the Tug Comanche Historical Rescue Foundation, a nonprofit, and she is still underway under her own power. You can read her story and see what is new at [tug202.org](https://tug202.org).\n\nIf you would like to help keep her running, the button below goes to our support page.\n\nThank you for being part of Comanche\'s story.\n\n— The Comanche crew',
   audience: { source: 'both', tag: '' }
 })
 
@@ -159,14 +159,14 @@ function Composer({ initial, pool, groups, onDone }) {
       <h2 style={{ fontSize: '1.6rem', marginTop: 8 }}>{b.id ? 'Edit draft' : 'New blast'}</h2>
       <div className="grid mail-composer" style={{ gridTemplateColumns: '1fr 1fr', gap: 24, alignItems: 'start' }}>
         <div className="form" style={{ maxWidth: 'none' }}>
-          <div><label>Subject *</label><input value={b.subject} onChange={set('subject')} placeholder="Reconnecting with the crew of Comanche" /></div>
+          <div><label>Subject *</label><input value={b.subject} onChange={set('subject')} placeholder="News from the tug Comanche" /></div>
           <div><label>Preheader <span className="small">(preview text in the inbox list, optional)</span></label><input value={b.preheader} onChange={set('preheader')} /></div>
           <div>
             <label>Body *</label>
             <Toolbar area={area} value={b.body} onChange={body => setB({ ...b, body })} />
             <textarea ref={area} style={{ minHeight: 340, fontFamily: 'ui-monospace, Menlo, Consolas, monospace', fontSize: '0.9rem' }} value={b.body} onChange={set('body')} />
           </div>
-          <div className="small">Select text and use the buttons, or type it: blank line = new paragraph · <code>**bold**</code> · <code>[label](https://…)</code> · lines starting <code>- </code> make a list. The unsubscribe link, the &ldquo;why you&rsquo;re receiving this&rdquo; footer and a &ldquo;keep me on the list&rdquo; button are added automatically.</div>
+          <div className="small">Select text and use the buttons, or type it: blank line = new paragraph · <code>**bold**</code> · <code>[label](https://…)</code> · lines starting <code>- </code> make a list. The unsubscribe link and the &ldquo;why you&rsquo;re receiving this&rdquo; footer are added automatically.</div>
           <div className="grid" style={{ gridTemplateColumns: '1fr 1.4fr', gap: 12 }}>
             <div><label>Button label <span className="small">(optional)</span></label><input value={b.cta_label || ''} onChange={set('cta_label')} placeholder="Donate" /></div>
             <div><label>Button link</label><input value={b.cta_url || ''} onChange={set('cta_url')} placeholder="https://tug202.org/support" /></div>
